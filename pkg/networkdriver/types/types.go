@@ -189,6 +189,13 @@ type DeviceManager interface {
 	RestoreDevice([]byte) (Device, error)
 }
 
+// Reclaimer is a DeviceManager whose unallocated devices can be left
+// on a half configured state (ex: missed NRI call) and wishes
+// to reclaim unallocated devices.
+type Reclaimer interface {
+	OnReclaim(func())
+}
+
 type DeviceConfig struct {
 	PodIfName string         `json:"podIfName,omitempty"` // Custom interface name for the pod namespace
 	Vlan      int32          `json:"vlan,omitempty"`      // VLAN ID to assign to the device (0 = untagged / no change)

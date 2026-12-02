@@ -23,6 +23,7 @@ import (
 	"github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2alpha1"
 	"github.com/cilium/cilium/pkg/logging/logfields"
 	"github.com/cilium/cilium/pkg/networkdriver/types"
+	"github.com/cilium/cilium/pkg/time"
 )
 
 const (
@@ -32,6 +33,8 @@ const (
 	// maxIfNameLen is the maximum length of a network interface name the
 	// kernel accepts (IFNAMSIZ is 16, including the trailing NUL).
 	maxIfNameLen = 15
+
+	defaultScanInterval = 30 * time.Second
 )
 
 var (
@@ -190,30 +193,53 @@ func (d *PciDevice) Recover(allocation types.DeviceAllocation) (types.Device, er
 }
 
 // Free resets a sr-iov VF device.
-func (d *PciDevice) Free(allocation types.DeviceAllocation) error {
-	config := allocation.Config
+// Free returns a VF to a clean state: clear its VLAN, and rename it to its
+// canonical name if it is in the root netns and drifted. It is idempotent, so
+// the driver also calls it on unallocated VFs to reclaim leftovers.
+func (d *PciDevice) Free(_ types.DeviceAllocation) error {
 	if d.PFName == "" {
-		return fmt.Errorf(
-			"failed to free VF: PF name is empty, device with name %s (%s) %w",
-			d.IfName(), d.KernelIfName(), errNotAVF,
-		)
+		return fmt.Errorf("failed to free VF: PF name is empty, device %s %w", d.IfName(), errNotAVF)
 	}
 
-	l, err := d.nl.LinkByName(d.PFName)
+	pf, err := d.nl.LinkByName(d.PFName)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve PF link with name %s: %w", d.PFName, err)
 	}
 
-	if config.Vlan != 0 {
-		if err := d.nl.LinkSetVfVlan(l, d.VFID, 0); err != nil {
-			return fmt.Errorf(
-				"failed to unset vlan id for vf %d on link %s: %w",
-				d.VFID, l.Attrs().Name, err,
-			)
+	if vfVlan(pf, d.VFID) != 0 {
+		if err := d.nl.LinkSetVfVlan(pf, d.VFID, 0); err != nil {
+			return fmt.Errorf("failed to unset vlan for vf %d on %s: %w", d.VFID, d.PFName, err)
 		}
 	}
 
+	// A VF in a pod is not in the root netns: leave the rename for when it returns.
+	link, err := d.FindLink()
+	if errors.Is(err, types.ErrLinkNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	canonical := d.KernelIfName()
+	if link.Attrs().Name == canonical {
+		return nil
+	}
+	if err := d.nl.LinkSetDown(link); err != nil {
+		return fmt.Errorf("failed to set vf %s down: %w", link.Attrs().Name, err)
+	}
+	if err := d.nl.LinkSetName(link, canonical); err != nil {
+		return fmt.Errorf("failed to rename vf %s to %s: %w", link.Attrs().Name, canonical, err)
+	}
 	return nil
+}
+
+func vfVlan(pf netlink.Link, vfID int) int {
+	for _, vf := range pf.Attrs().Vfs {
+		if vf.ID == vfID {
+			return vf.Vlan
+		}
+	}
+	return 0
 }
 
 // Match evaluates a filter to determine if the device matches it.
@@ -275,10 +301,14 @@ func (d *PciDevice) UnmarshalBinary(data []byte) error {
 }
 
 type SRIOVManager struct {
-	logger  *slog.Logger
-	sysPath string
-	config  *v2alpha1.SRIOVDeviceManagerConfig
-	nl      netlinkOps
+	logger       *slog.Logger
+	sysPath      string
+	config       *v2alpha1.SRIOVDeviceManagerConfig
+	nl           netlinkOps
+	scanInterval time.Duration
+	// reclaim, if set via OnReclaim, runs once per scan tick on the Run
+	// goroutine so the driver can reclaim drifted/leftover free VFs.
+	reclaim func()
 }
 
 func NewManager(logger *slog.Logger, cfg *v2alpha1.SRIOVDeviceManagerConfig, opts ...func(*SRIOVManager)) (*SRIOVManager, error) {
@@ -296,6 +326,9 @@ func NewManager(logger *slog.Logger, cfg *v2alpha1.SRIOVDeviceManagerConfig, opt
 	if mgr.sysPath == "" {
 		mgr.sysPath = defaultSysfsPath
 	}
+	if mgr.scanInterval == 0 {
+		mgr.scanInterval = defaultScanInterval
+	}
 
 	mgr.logger.Debug(
 		"initializing sr-iov device manager",
@@ -308,10 +341,6 @@ func NewManager(logger *slog.Logger, cfg *v2alpha1.SRIOVDeviceManagerConfig, opt
 		mgr.logger.Warn("failed to set up VFs on some PFs, skipping them", logfields.Error, err)
 	}
 
-	// Rename free VFs to their canonical names so the pool's naming is
-	// consistent regardless of how a VF was left by a prior pod.
-	mgr.renameVFsToCanonical()
-
 	return mgr, nil
 }
 
@@ -319,58 +348,58 @@ func (mgr *SRIOVManager) Type() types.DeviceManagerType {
 	return types.DeviceManagerTypeSRIOV
 }
 
-// Run publishes the discovered SR-IOV VF devices once, then blocks until ctx
-// is cancelled. SR-IOV devices are static — determined by the PF configuration
-// at startup — so a single publish is sufficient.
+// OnReclaim registers a hook that Run invokes once per scan tick (types.Reclaimer),
+// so the driver reclaims drifted or leftover unallocated VFs on the scan cadence
+func (mgr *SRIOVManager) OnReclaim(fn func()) {
+	mgr.reclaim = fn
+}
+
+// Run rescans every scanInterval, republishing only when the set of VFs changes
+// and invoking reclaim to handle unallocated devices.
 func (mgr *SRIOVManager) Run(ctx context.Context, publish func([]types.Device)) error {
-	devices, err := mgr.listDevices()
-	if err != nil {
-		return err
-	}
-	publish(devices)
-	<-ctx.Done()
-	return nil
-}
-
-// renameVFsToCanonical renames every managed VF present in the root netns to
-// its canonical name. A VF allocated to a pod lives in that pod's netns, is not
-// returned by LinkList, and is left untouched. Failures are logged, not fatal.
-func (mgr *SRIOVManager) renameVFsToCanonical() {
-	devices, err := mgr.listDevices()
-	if err != nil {
-		mgr.logger.Warn("failed to list VFs for canonical rename", logfields.Error, err)
-		return
-	}
-
-	for _, d := range devices {
-		dev := d.(*PciDevice)
-		link, err := dev.FindLink()
+	var published []types.Device
+	first := true
+	tick := func() {
+		devices, err := mgr.listDevices()
 		if err != nil {
-			continue // not in the root netns: allocated to a pod, or no netdev
+			mgr.logger.Warn("failed to list SR-IOV devices", logfields.Error, err)
+		} else if first || deviceSetChanged(published, devices) {
+			publish(devices)
+			published = devices
+			first = false
 		}
-		canonical := dev.KernelIfName()
-		if link.Attrs().Name == canonical {
-			continue
+		if mgr.reclaim != nil {
+			mgr.reclaim()
 		}
-		if err := mgr.renameLink(link, canonical); err != nil {
-			mgr.logger.Warn("failed to rename VF to its canonical name",
-				logfields.Interface, dev.PFName,
-				logfields.Device, canonical,
-				logfields.Error, err,
-			)
+	}
+
+	tick()
+	ticker := time.NewTicker(mgr.scanInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			tick()
 		}
 	}
 }
 
-// renameLink downs the link (the kernel needs it down) and renames it.
-func (mgr *SRIOVManager) renameLink(l netlink.Link, name string) error {
-	if err := mgr.nl.LinkSetDown(l); err != nil {
-		return fmt.Errorf("failed to set link %s down: %w", l.Attrs().Name, err)
+func deviceSetChanged(a, b []types.Device) bool {
+	if len(a) != len(b) {
+		return true
 	}
-	if err := mgr.nl.LinkSetName(l, name); err != nil {
-		return fmt.Errorf("failed to rename link %s to %s: %w", l.Attrs().Name, name, err)
+	seen := make(map[string]struct{}, len(a))
+	for _, d := range a {
+		seen[d.IfName()] = struct{}{}
 	}
-	return nil
+	for _, d := range b {
+		if _, ok := seen[d.IfName()]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (mgr *SRIOVManager) pciDevicesPath() string {
