@@ -937,8 +937,8 @@ func TestRenameVFsToCanonical(t *testing.T) {
 		fs, nl, mgr, pf := newMgr(t)
 		fs.addVF(pf, vfPCI[0], "", 0)
 		fs.addVF(pf, vfPCI[1], "", 1)
-		nl.addLink(newFakeLink("eswitch0", vfPCI[0], nil)) // odd name
-		nl.addLink(newFakeLink("mypfv1", vfPCI[1], nil))   // already canonical
+		nl.addLink(newFakeLink("eswitch0", vfPCI[0], nil))    // odd name
+		nl.addLink(newFakeLink("vf000002003", vfPCI[1], nil)) // already canonical
 
 		mgr.renameVFsToCanonical()
 		require.Equal(t, "vf000002002", linkNameByPCI(nl, vfPCI[0]))
