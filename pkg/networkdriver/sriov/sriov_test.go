@@ -426,7 +426,7 @@ func TestNewManagerSkipsBadPFs(t *testing.T) {
 }
 
 // TestPciDevice_Match covers the Match() method across all filter fields.
-// IfNames matches the VF's canonical name (derived from PF name and VF id).
+// IfNames matches the VF's canonical name.
 func TestPciDevice_Match(t *testing.T) {
 	// baseline is a typical SR-IOV VF; its canonical name is "ens1f0v0".
 	baseline := PciDevice{
@@ -604,10 +604,7 @@ func TestPciDevice_Match(t *testing.T) {
 
 // ----------------------------------------------------------------------------
 // TestPciDevice_SetupFree — covers VLAN configuration on Setup/Free, and the
-// not-a-VF guard when PFName is empty. This is the unit-testable equivalent
-// of sriov-test.sh's TC-4 (VLAN set on Setup, reset to 0 on Free), without
-// requiring real hardware: fakeNetlinkOps.LinkSetVfVlan records every call so
-// we can assert exactly which VF/VLAN combination was requested.
+// not-a-VF guard when PFName is empty.
 // ----------------------------------------------------------------------------
 
 func TestPciDevice_SetupFree(t *testing.T) {
@@ -712,13 +709,6 @@ func TestPciDevice_SetupFree(t *testing.T) {
 	})
 }
 
-// ----------------------------------------------------------------------------
-// TestPciDevice_Merge — covers carrying KernelIfName forward across a rescan
-// that cannot determine one (e.g. the VF has moved into a pod's netns and its
-// sysfs net/ entry is gone). This is the unit-testable equivalent of
-// sriov-test.sh's TC-8.
-// ----------------------------------------------------------------------------
-
 func TestPciDevice_FindLink(t *testing.T) {
 	nl := newFakeNetlink()
 	nl.addLink(newFakeLink("mypf", "0000:02:00.0", nil))
@@ -742,10 +732,7 @@ func TestPciDevice_FindLink(t *testing.T) {
 // ----------------------------------------------------------------------------
 // TestPciDevice_MarshalUnmarshalRoundTrip — guards against the class of bug
 // where a custom (Un)MarshalBinary/TextMarshaler double-encodes or otherwise
-// loses data. PciDevice's Marshal/UnmarshalBinary are the wire format used to
-// persist allocations across an agent restart (see RestoreDevice), so a
-// silent round-trip failure here would manifest as sriov-test.sh's TC-7/TC-8
-// restore-from-claim checks failing on real hardware.
+// loses data.
 // ----------------------------------------------------------------------------
 
 func TestPciDevice_MarshalUnmarshalRoundTrip(t *testing.T) {
